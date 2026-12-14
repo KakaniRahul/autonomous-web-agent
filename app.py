@@ -1,57 +1,3 @@
-import os
-import io
-import json
-import base64
-import asyncio
-import traceback
-import gradio as gr
-from steel import Steel
-from playwright.async_api import async_playwright
-from google import genai
-from google.genai import types
-from pydantic import BaseModel
-
-client = genai.Client(api_key=os.environ.get("GEMINI_API_KEY"))
-steel_client = Steel(steel_api_key=os.environ.get("STEEL_API_KEY"))
-
-class AgentAction(BaseModel):
-    thought: str
-    action: str             # "click", "type", "scroll", "done", or "fail"
-    element_id: int = 0
-    text: str = ""
-    is_risky: bool = False  # True if submitting forms, buying, or deleting
-
-approval_event = asyncio.Event()
-user_approved = False
-
-def approve_action():
-    global user_approved
-    user_approved = True
-    approval_event.set()
-    return gr.update(visible=False)
-
-def reject_action():
-    global user_approved
-    user_approved = False
-    approval_event.set()
-    return gr.update(visible=False)
-
-async def render_live_view(page, viewer_url):
-    try:
-        img_bytes = await page.screenshot(type="jpeg", quality=65)
-        b64 = base64.b64encode(img_bytes).decode("utf-8")
-        return f"""
-        <div style="border: 2px solid #2563eb; border-radius: 8px; overflow: hidden; background: #111;">
-            <div style="background: #1e293b; padding: 8px 12px; display: flex; justify-content: space-between; align-items: center;">
-                <span style="color: #38bdf8; font-weight: bold;">LIVE BROWSER STREAM: {page.url[:55]}</span>
-                <a href="{viewer_url}" target="_blank" style="background: #2563eb; color: white; padding: 4px 10px; border-radius: 4px; text-decoration: none; font-size: 12px;">Open Interactive Steel Tab ↗</a>
-            </div>
-            <img src="data:image/jpeg;base64,{b64}" style="width: 100%; display: block;" />
-        </div>
-        """
-    except Exception:
-        return f'<p>View live session here: <a href="{viewer_url}" target="_blank">{viewer_url}</a></p>'
-
 async def run_agent(start_url, goal):
     global user_approved
     session = None
@@ -66,13 +12,13 @@ async def run_agent(start_url, goal):
             start_url = "https://" + start_url
 
         logs = "Starting cloud browser session on Steel.dev...\n"
-        yield logs, view_html, gr.update(visible=False)
+        yield logs, view_html, gr.update(visible=False), ""
 
         session = steel_client.sessions.create()
         viewer_url = session.session_viewer_url
 
         logs += "Live browser connected! Opening target website...\n"
-        yield logs, view_html, gr.update(visible=False)
+        yield logs, view_html, gr.update(visible=False), ""
 
         async with async_playwright() as p:
             browser = await p.chromium.connect_over_cdp(
@@ -85,7 +31,7 @@ async def run_agent(start_url, goal):
             await asyncio.sleep(1.5)
             view_html = await render_live_view(page, viewer_url)
             logs += f"Loaded: {page.url}\n"
-            yield logs, view_html, gr.update(visible=False)
+            yield logs, view_html, gr.update(visible=False), ""
 
             history = []
 
@@ -99,9 +45,11 @@ async def run_agent(start_url, goal):
                 Visible Interactive Elements: {json.dumps(elements[:80])}
 
                 Decide the single next step to complete the goal on this unfamiliar site.
-                Always include element_id (use 0 if action is 'scroll', 'done', or 'fail').
-                Dismiss cookie banners if they block buttons. Use 'scroll' if needed.
-                Set is_risky=True ONLY if clicking a final submit, delete, or purchase button.
+                Rules:
+                - Always include element_id (use 0 if action is 'scroll', 'wait_for_human', 'done', or 'fail').
+                - If a CAPTCHA, bot check, or manual login screen appears, set action='wait_for_human' so the user can complete it in the interactive browser tab.
+                - Dismiss cookie banners if they block buttons. Use 'scroll' if needed.
+                - Set is_risky=True ONLY if clicking a final submit, delete, or purchase button.
                 """
 
                 response = client.models.generate_content(
@@ -121,23 +69,44 @@ async def run_agent(start_url, goal):
                 is_risky = decision.get("is_risky", False)
 
                 logs += f"\n[Step {step}] Thought: {thought}\n"
-                yield logs, view_html, gr.update(visible=False)
+                yield logs, view_html, gr.update(visible=False), ""
 
                 if action in ["done", "fail"]:
                     logs += f"\nResult: {thought}\n"
                     view_html = await render_live_view(page, viewer_url)
-                    yield logs, view_html, gr.update(visible=False)
+                    yield logs, view_html, gr.update(visible=False), ""
                     break
+
+                if action == "wait_for_human":
+                    approval_event.clear()
+                    view_html = await render_live_view(page, viewer_url)
+                    alert_msg = "Human Verification Needed: Click 'Open Interactive Steel Tab' on the right, solve the CAPTCHA or log in manually, then click 'Approve / Resume' below."
+                    logs += "PAUSED FOR HUMAN INTERVENTION: Waiting for you to complete verification in the Steel tab...\n"
+                    yield logs, view_html, gr.update(visible=True), alert_msg
+                    await approval_event.wait()
+
+                    if not user_approved:
+                        logs += "Stopped by user.\n"
+                        yield logs, view_html, gr.update(visible=False), ""
+                        break
+
+                    logs += "Resuming autonomous execution...\n"
+                    await asyncio.sleep(2)
+                    view_html = await render_live_view(page, viewer_url)
+                    history.append("Human completed manual verification/CAPTCHA")
+                    yield logs, view_html, gr.update(visible=False), ""
+                    continue
 
                 if is_risky:
                     approval_event.clear()
+                    alert_msg = f"Safe Action Confirmation Required: Agent wants to {action} element #{el_id}. Approve?"
                     logs += f"SAFETY PAUSE: Agent wants to {action} element #{el_id}. Approve or Reject!\n"
-                    yield logs, view_html, gr.update(visible=True)
+                    yield logs, view_html, gr.update(visible=True), alert_msg
                     await approval_event.wait()
 
                     if not user_approved:
                         logs += "Action rejected by user. Agent stopped.\n"
-                        yield logs, view_html, gr.update(visible=False)
+                        yield logs, view_html, gr.update(visible=False), ""
                         break
                     logs += "Approved by user!\n"
 
@@ -149,7 +118,7 @@ async def run_agent(start_url, goal):
                             if (el) el.style.border = '3px solid red';
                         """)
                         view_html = await render_live_view(page, viewer_url)
-                        yield logs, view_html, gr.update(visible=False)
+                        yield logs, view_html, gr.update(visible=False), ""
                         await asyncio.sleep(0.5)
 
                     if action == "click" and el_id > 0:
@@ -166,28 +135,29 @@ async def run_agent(start_url, goal):
                     await asyncio.sleep(1.5)
                     view_html = await render_live_view(page, viewer_url)
                     history.append(decision)
-                    yield logs, view_html, gr.update(visible=False)
+                    yield logs, view_html, gr.update(visible=False), ""
                 except Exception as e:
                     history.append(f"Action failed: {str(e)}")
                     logs += "Recovering from minor error and replanning...\n"
-                    yield logs, view_html, gr.update(visible=False)
+                    yield logs, view_html, gr.update(visible=False), ""
 
             await browser.close()
 
     except Exception as e:
         logs += f"\nERROR DETAILS:\n{str(e)}\n{traceback.format_exc()[-300:]}"
-        yield logs, view_html, gr.update(visible=False)
+        yield logs, view_html, gr.update(visible=False), ""
     finally:
         if session:
             try:
                 steel_client.sessions.release(session.id)
                 logs += "\nCloud browser session closed cleanly."
-                yield logs, view_html, gr.update(visible=False)
+                yield logs, view_html, gr.update(visible=False), ""
             except Exception:
                 pass
+placeholder_html = "<div style='height:550px; background:#1e1e1e; color:#888; display:flex; align-items:center; justify-content:center; border-radius:8px;'>Click Launch Autonomous Agent to start live browser stream</div>"
 
 with gr.Blocks(title="Autonomous Web Task Agent") as demo:
-    gr.Markdown("# Autonomous Web Task Agent (Problem Statement 01)")
+    gr.Markdown("Autonomous Web Task Agent (Problem Statement 01)")
     with gr.Row():
         with gr.Column(scale=1):
             url_input = gr.Textbox(label="Target Website URL", value="https://toscrape.com")
@@ -195,17 +165,17 @@ with gr.Blocks(title="Autonomous Web Task Agent") as demo:
             start_btn = gr.Button("Launch Autonomous Agent", variant="primary")
 
             with gr.Group(visible=False) as confirm_box:
-                gr.Markdown("### Safe Action Confirmation Required")
+                confirm_label = gr.Markdown("Action Required")
                 with gr.Row():
-                    yes_btn = gr.Button("Approve Action", variant="primary")
+                    yes_btn = gr.Button("Approve / Resume", variant="primary")
                     no_btn = gr.Button("Reject & Stop", variant="stop")
 
             log_output = gr.Textbox(label="Live Agent Reasoning & State Log", lines=15, interactive=False)
 
         with gr.Column(scale=2):
-            live_browser = gr.HTML(label="Live Browser Screen", value="<div style='height:550px; background:#1e1e1e; color:#888; display:flex; align-items:center; justify-content:center; border-radius:8px;'>Click 'Launch Autonomous Agent' to start live browser stream</div>")
+            live_browser = gr.HTML(label="Live Browser Screen", value=placeholder_html)
 
-    start_btn.click(fn=run_agent, inputs=[url_input, goal_input], outputs=[log_output, live_browser, confirm_box])
+    start_btn.click(fn=run_agent, inputs=[url_input, goal_input], outputs=[log_output, live_browser, confirm_box, confirm_label])
     yes_btn.click(fn=approve_action, outputs=[confirm_box])
     no_btn.click(fn=reject_action, outputs=[confirm_box])
 
