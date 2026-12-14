@@ -1,7 +1,64 @@
+import os
+import json
+import base64
+import asyncio
+import traceback
+import gradio as gr
+from steel import Steel
+from playwright.async_api import async_playwright
+from google import genai
+from google.genai import types
+from pydantic import BaseModel
+
+client = genai.Client(api_key=os.environ.get("GEMINI_API_KEY"))
+steel_client = Steel(steel_api_key=os.environ.get("STEEL_API_KEY"))
+
+class AgentAction(BaseModel):
+    thought: str
+    action: str             # "click", "type", "scroll", "go_back", "wait_for_human", "done", or "fail"
+    element_id: int = 0
+    text: str = ""
+    is_risky: bool = False  # True if submitting forms, buying, or deleting
+
+approval_event = asyncio.Event()
+user_approved = False
+
+def approve_action():
+    global user_approved
+    user_approved = True
+    approval_event.set()
+    return gr.update(visible=False)
+
+def reject_action():
+    global user_approved
+    user_approved = False
+    approval_event.set()
+    return gr.update(visible=False)
+
+async def render_live_view(page, viewer_url):
+    try:
+        img_bytes = await page.screenshot(type="jpeg", quality=65)
+        b64 = base64.b64encode(img_bytes).decode("utf-8")
+        return (
+            '<div style="border: 2px solid #2563eb; border-radius: 8px; overflow: hidden; background: #111;">'
+            '<div style="background: #1e293b; padding: 8px 12px; display: flex; justify-content: space-between; align-items: center;">'
+            f'<span style="color: #38bdf8; font-weight: bold;">LIVE BROWSER STREAM: {page.url[:55]}</span>'
+            f'<a href="{viewer_url}" target="_blank" style="background: #2563eb; color: white; padding: 4px 10px; border-radius: 4px; text-decoration: none; font-size: 12px;">Open Interactive Steel Tab ↗</a>'
+            '</div>'
+            f'<img src="data:image/jpeg;base64,{b64}" style="width: 100%; display: block;" />'
+            '</div>'
+        )
+    except Exception:
+        return f'<p>View live session here: <a href="{viewer_url}" target="_blank">{viewer_url}</a></p>'
+
 async def run_agent(start_url, goal):
     global user_approved
     session = None
-    view_html = "<div style='height:550px; background:#1e1e1e; color:#888; display:flex; align-items:center; justify-content:center; border-radius:8px;'>Waiting for browser session...</div>"
+    view_html = (
+        "<div style='height:550px; background:#1e1e1e; color:#888; "
+        "display:flex; align-items:center; justify-content:center; border-radius:8px;'>"
+        "Waiting for browser session...</div>"
+    )
     logs = ""
 
     try:
@@ -46,8 +103,9 @@ async def run_agent(start_url, goal):
 
                 Decide the single next step to complete the goal on this unfamiliar site.
                 Rules:
-                - Always include element_id (use 0 if action is 'scroll', 'wait_for_human', 'done', or 'fail').
+                - Always include element_id (use 0 if action is 'scroll', 'go_back', 'wait_for_human', 'done', or 'fail').
                 - If a CAPTCHA, bot check, or manual login screen appears, set action='wait_for_human' so the user can complete it in the interactive browser tab.
+                - Use 'go_back' if you navigated to a dead-end page.
                 - Dismiss cookie banners if they block buttons. Use 'scroll' if needed.
                 - Set is_risky=True ONLY if clicking a final submit, delete, or purchase button.
                 """
@@ -80,7 +138,7 @@ async def run_agent(start_url, goal):
                 if action == "wait_for_human":
                     approval_event.clear()
                     view_html = await render_live_view(page, viewer_url)
-                    alert_msg = "Human Verification Needed: Click 'Open Interactive Steel Tab' on the right, solve the CAPTCHA or log in manually, then click 'Approve / Resume' below."
+                    alert_msg = "### Human Verification Needed\nClick **Open Interactive Steel Tab ↗** on the right, solve the CAPTCHA or log in manually, then click **Approve / Resume** below."
                     logs += "PAUSED FOR HUMAN INTERVENTION: Waiting for you to complete verification in the Steel tab...\n"
                     yield logs, view_html, gr.update(visible=True), alert_msg
                     await approval_event.wait()
@@ -99,7 +157,7 @@ async def run_agent(start_url, goal):
 
                 if is_risky:
                     approval_event.clear()
-                    alert_msg = f"Safe Action Confirmation Required: Agent wants to {action} element #{el_id}. Approve?"
+                    alert_msg = f"### Safe Action Confirmation Required\nAgent wants to **{action}** element **#{el_id}**. Approve?"
                     logs += f"SAFETY PAUSE: Agent wants to {action} element #{el_id}. Approve or Reject!\n"
                     yield logs, view_html, gr.update(visible=True), alert_msg
                     await approval_event.wait()
@@ -127,12 +185,24 @@ async def run_agent(start_url, goal):
                         except Exception:
                             await page.evaluate(f"document.querySelector(\"{selector}\")?.click()")
                     elif action == "type" and el_id > 0:
-                        await page.fill(selector, text_val, timeout=4000)
-                        await page.press(selector, "Enter")
+                        tag_name = await page.evaluate(f"document.querySelector(\"{selector}\")?.tagName.toLowerCase()")
+                        if tag_name == "select":
+                            await page.select_option(selector, label=text_val)
+                        else:
+                            await page.fill(selector, text_val, timeout=4000)
+                            await page.press(selector, "Enter")
                     elif action == "scroll":
                         await page.mouse.wheel(0, 500)
+                    elif action == "go_back":
+                        await page.go_back(timeout=10000)
 
                     await asyncio.sleep(1.5)
+
+                    # Automatically switch to the newest tab if a link opened a new tab
+                    if len(context.pages) > 1:
+                        page = context.pages[-1]
+                        await page.bring_to_front()
+
                     view_html = await render_live_view(page, viewer_url)
                     history.append(decision)
                     yield logs, view_html, gr.update(visible=False), ""
@@ -154,18 +224,23 @@ async def run_agent(start_url, goal):
                 yield logs, view_html, gr.update(visible=False), ""
             except Exception:
                 pass
-placeholder_html = "<div style='height:550px; background:#1e1e1e; color:#888; display:flex; align-items:center; justify-content:center; border-radius:8px;'>Click Launch Autonomous Agent to start live browser stream</div>"
+
+placeholder_html = (
+    "<div style='height:550px; background:#1e1e1e; color:#888; "
+    "display:flex; align-items:center; justify-content:center; border-radius:8px;'>"
+    "Click 'Launch Autonomous Agent' to start live browser stream</div>"
+)
 
 with gr.Blocks(title="Autonomous Web Task Agent") as demo:
-    gr.Markdown("Autonomous Web Task Agent (Problem Statement 01)")
+    gr.Markdown("# Autonomous Web Task Agent (Problem Statement 01)")
     with gr.Row():
         with gr.Column(scale=1):
-            url_input = gr.Textbox(label="Target Website URL", value="https://toscrape.com")
+            url_input = gr.Textbox(label="Target Website URL", value="https://books.toscrape.com")
             goal_input = gr.Textbox(label="Natural Language Task", value="Click on Travel category and open the first book")
             start_btn = gr.Button("Launch Autonomous Agent", variant="primary")
 
             with gr.Group(visible=False) as confirm_box:
-                confirm_label = gr.Markdown("Action Required")
+                confirm_label = gr.Markdown("### Action Required")
                 with gr.Row():
                     yes_btn = gr.Button("Approve / Resume", variant="primary")
                     no_btn = gr.Button("Reject & Stop", variant="stop")
