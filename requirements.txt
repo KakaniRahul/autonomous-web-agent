@@ -1,5 +1,6 @@
 gradio
 playwright
+steel-sdk
 google-genai
 pydantic
-requests
+
