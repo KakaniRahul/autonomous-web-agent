@@ -1,5 +1,7 @@
 import os
+import io
 import json
+import base64
 import asyncio
 import traceback
 import gradio as gr
@@ -34,10 +36,26 @@ def reject_action():
     approval_event.set()
     return gr.update(visible=False)
 
+async def render_live_view(page, viewer_url):
+    try:
+        img_bytes = await page.screenshot(type="jpeg", quality=65)
+        b64 = base64.b64encode(img_bytes).decode("utf-8")
+        return f"""
+        <div style="border: 2px solid #2563eb; border-radius: 8px; overflow: hidden; background: #111;">
+            <div style="background: #1e293b; padding: 8px 12px; display: flex; justify-content: space-between; align-items: center;">
+                <span style="color: #38bdf8; font-weight: bold;">LIVE BROWSER STREAM: {page.url[:55]}</span>
+                <a href="{viewer_url}" target="_blank" style="background: #2563eb; color: white; padding: 4px 10px; border-radius: 4px; text-decoration: none; font-size: 12px;">Open Interactive Steel Tab ↗</a>
+            </div>
+            <img src="data:image/jpeg;base64,{b64}" style="width: 100%; display: block;" />
+        </div>
+        """
+    except Exception:
+        return f'<p>View live session here: <a href="{viewer_url}" target="_blank">{viewer_url}</a></p>'
+
 async def run_agent(start_url, goal):
     global user_approved
     session = None
-    iframe_html = "<div style='height:600px; background:#1e1e1e; color:#888; display:flex; align-items:center; justify-content:center; border-radius:8px;'>Waiting for browser session...</div>"
+    view_html = "<div style='height:550px; background:#1e1e1e; color:#888; display:flex; align-items:center; justify-content:center; border-radius:8px;'>Waiting for browser session...</div>"
     logs = ""
 
     try:
@@ -48,15 +66,13 @@ async def run_agent(start_url, goal):
             start_url = "https://" + start_url
 
         logs = "Starting cloud browser session on Steel.dev...\n"
-        yield logs, iframe_html, gr.update(visible=False)
+        yield logs, view_html, gr.update(visible=False)
 
-        # Create a cloud browser session on Steel.dev (includes built-in stealth)
         session = steel_client.sessions.create()
         viewer_url = session.session_viewer_url
-        iframe_html = f'<iframe src="{viewer_url}" width="100%" height="600px" style="border: 2px solid #2563eb; border-radius: 8px;"></iframe>'
 
         logs += "Live browser connected! Opening target website...\n"
-        yield logs, iframe_html, gr.update(visible=False)
+        yield logs, view_html, gr.update(visible=False)
 
         async with async_playwright() as p:
             browser = await p.chromium.connect_over_cdp(
@@ -66,9 +82,10 @@ async def run_agent(start_url, goal):
             page = context.pages[0]
 
             await page.goto(start_url, wait_until="domcontentloaded", timeout=30000)
-            await asyncio.sleep(2)
+            await asyncio.sleep(1.5)
+            view_html = await render_live_view(page, viewer_url)
             logs += f"Loaded: {page.url}\n"
-            yield logs, iframe_html, gr.update(visible=False)
+            yield logs, view_html, gr.update(visible=False)
 
             history = []
 
@@ -104,22 +121,23 @@ async def run_agent(start_url, goal):
                 is_risky = decision.get("is_risky", False)
 
                 logs += f"\n[Step {step}] Thought: {thought}\n"
-                yield logs, iframe_html, gr.update(visible=False)
+                yield logs, view_html, gr.update(visible=False)
 
                 if action in ["done", "fail"]:
                     logs += f"\nResult: {thought}\n"
-                    yield logs, iframe_html, gr.update(visible=False)
+                    view_html = await render_live_view(page, viewer_url)
+                    yield logs, view_html, gr.update(visible=False)
                     break
 
                 if is_risky:
                     approval_event.clear()
                     logs += f"SAFETY PAUSE: Agent wants to {action} element #{el_id}. Approve or Reject!\n"
-                    yield logs, iframe_html, gr.update(visible=True)
+                    yield logs, view_html, gr.update(visible=True)
                     await approval_event.wait()
 
                     if not user_approved:
                         logs += "Action rejected by user. Agent stopped.\n"
-                        yield logs, iframe_html, gr.update(visible=False)
+                        yield logs, view_html, gr.update(visible=False)
                         break
                     logs += "Approved by user!\n"
 
@@ -130,7 +148,9 @@ async def run_agent(start_url, goal):
                             const el = document.querySelector("{selector}");
                             if (el) el.style.border = '3px solid red';
                         """)
-                        await asyncio.sleep(0.6)
+                        view_html = await render_live_view(page, viewer_url)
+                        yield logs, view_html, gr.update(visible=False)
+                        await asyncio.sleep(0.5)
 
                     if action == "click" and el_id > 0:
                         try:
@@ -143,29 +163,31 @@ async def run_agent(start_url, goal):
                     elif action == "scroll":
                         await page.mouse.wheel(0, 500)
 
-                    await asyncio.sleep(2)
+                    await asyncio.sleep(1.5)
+                    view_html = await render_live_view(page, viewer_url)
                     history.append(decision)
+                    yield logs, view_html, gr.update(visible=False)
                 except Exception as e:
                     history.append(f"Action failed: {str(e)}")
                     logs += "Recovering from minor error and replanning...\n"
-                    yield logs, iframe_html, gr.update(visible=False)
+                    yield logs, view_html, gr.update(visible=False)
 
             await browser.close()
 
     except Exception as e:
         logs += f"\nERROR DETAILS:\n{str(e)}\n{traceback.format_exc()[-300:]}"
-        yield logs, iframe_html, gr.update(visible=False)
+        yield logs, view_html, gr.update(visible=False)
     finally:
         if session:
             try:
                 steel_client.sessions.release(session.id)
                 logs += "\nCloud browser session closed cleanly."
-                yield logs, iframe_html, gr.update(visible=False)
+                yield logs, view_html, gr.update(visible=False)
             except Exception:
                 pass
 
 with gr.Blocks(title="Autonomous Web Task Agent") as demo:
-    gr.Markdown("# Autonomous Web Task Agent (Live Real-Time Browser)")
+    gr.Markdown("# Autonomous Web Task Agent (Problem Statement 01)")
     with gr.Row():
         with gr.Column(scale=1):
             url_input = gr.Textbox(label="Target Website URL", value="https://toscrape.com")
@@ -181,7 +203,7 @@ with gr.Blocks(title="Autonomous Web Task Agent") as demo:
             log_output = gr.Textbox(label="Live Agent Reasoning & State Log", lines=15, interactive=False)
 
         with gr.Column(scale=2):
-            live_browser = gr.HTML(label="Live Real-Time Browser Screen", value="<div style='height:600px; background:#1e1e1e; color:#888; display:flex; align-items:center; justify-content:center; border-radius:8px;'>Click 'Launch Autonomous Agent' to start live browser stream</div>")
+            live_browser = gr.HTML(label="Live Browser Screen", value="<div style='height:550px; background:#1e1e1e; color:#888; display:flex; align-items:center; justify-content:center; border-radius:8px;'>Click 'Launch Autonomous Agent' to start live browser stream</div>")
 
     start_btn.click(fn=run_agent, inputs=[url_input, goal_input], outputs=[log_output, live_browser, confirm_box])
     yes_btn.click(fn=approve_action, outputs=[confirm_box])
