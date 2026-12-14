@@ -1,6 +1,5 @@
 gradio
 playwright
-playwright-stealth
 google-genai
 pydantic
 requests
