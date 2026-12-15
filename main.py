@@ -48,6 +48,7 @@ def resolve_initial_url(start_url: str, goal: str) -> str:
             return url
     return "https://duckduckgo.com" + goal.replace(" ", "+")
 
+
 def quick_classify(goal: str) -> str:
     g = goal.lower()
     if any(w in g for w in ["buy", "shop", "price", "cart", "product", "amazon", "ebay", "flipkart"]):
