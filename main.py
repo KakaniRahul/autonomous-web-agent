@@ -22,26 +22,6 @@ app.add_middleware(
 client = genai.Client(api_key=os.environ.get("GEMINI_API_KEY"))
 steel_client = Steel(steel_api_key=os.environ.get("STEEL_API_KEY"))
 
-KNOWN_SITES = {
-    "youtube": "https://youtube.com",
-    "wikipedia": "https://wikipedia.org",
-    "github": "https://github.com",
-    "amazon": "https://amazon.in",
-    "flipkart": "https://flipkart.com",
-    "ebay": "https://ebay.com",
-    "flights": "https://google.com",
-    "weather": "https://timeanddate.com",
-}
-
-def resolve_initial_url(start_url: str, goal: str) -> str:
-    if start_url:
-        return start_url if start_url.startswith("http") else "https://" + start_url
-    lower = goal.lower()
-    for key, url in KNOWN_SITES.items():
-        if key in lower:
-            return url
-    return "https://duckduckgo.com" + goal.replace(" ", "+")
-
 class ChoiceOption(BaseModel):
     label: str
     value: str
@@ -49,9 +29,7 @@ class ChoiceOption(BaseModel):
 
 class AgentStep(BaseModel):
     thought: str
-    operation: str
-    label: str
-    evidence: str
+    route_step: int
     action: str
     element_id: int = 0
     text: str = ""
@@ -60,7 +38,7 @@ class AgentStep(BaseModel):
 
 async def send_frame(ws: WebSocket, page, viewer_url: str):
     try:
-        img_bytes = await page.screenshot(type="jpeg", quality=45)
+        img_bytes = await page.screenshot(type="jpeg", quality=60)
         b64 = base64.b64encode(img_bytes).decode("utf-8")
         await ws.send_json({
             "type": "frame",
@@ -74,6 +52,7 @@ async def send_frame(ws: WebSocket, page, viewer_url: str):
 @app.get("/")
 def health():
     return {"status": "Autonomous Web Agent API Running"}
+
 @app.websocket("/")
 @app.websocket("/ws")
 async def websocket_endpoint(ws: WebSocket):
@@ -92,14 +71,11 @@ async def websocket_endpoint(ws: WebSocket):
                     await start_queue.put(msg)
                 elif msg_type == "pause":
                     pause_event.clear()
-                    await ws.send_json({"type": "pause", "reason": "manual", "summary": "Paused by user. Click Done / Resume to continue."})
+                    await ws.send_json({"type": "pause", "reason": "manual", "summary": "Paused by user. Click Resume to continue."})
                 elif msg_type in ["resume", "select_choice"]:
                     user_choice_data.clear()
                     user_choice_data.update(msg)
                     pause_event.set()
-                elif msg_type == "stop":
-                    pause_event.set()
-                    raise WebSocketDisconnect()
         except WebSocketDisconnect:
             pass
 
@@ -108,7 +84,7 @@ async def websocket_endpoint(ws: WebSocket):
 
     try:
         start_msg = await start_queue.get()
-        raw_url = start_msg.get("url", "").strip()
+        start_url = start_msg.get("url", "").strip()
         goal = start_msg.get("goal", "").strip()
         lang = start_msg.get("lang", "en-IN")
 
@@ -116,7 +92,7 @@ async def websocket_endpoint(ws: WebSocket):
             dom_js = f.read()
 
         category = classify_prompt(client, goal)
-        await ws.send_json({"type": "route_init", "category": category})
+        await ws.send_json({"type": "route_init", "category": category, "active_step": 1})
 
         session = steel_client.sessions.create()
         viewer_url = session.session_viewer_url
@@ -128,14 +104,19 @@ async def websocket_endpoint(ws: WebSocket):
             context = browser.contexts[0]
             page = context.pages[0]
 
-            target_url = resolve_initial_url(raw_url, goal)
-            await page.goto(target_url, wait_until="domcontentloaded", timeout=25000)
-            await asyncio.sleep(0.8)
+            if not start_url:
+                search_q = goal.replace(" ", "+")
+                start_url = f"https://google.com{search_q}"
+            elif not start_url.startswith("http"):
+                start_url = "https://" + start_url
+
+            await page.goto(start_url, wait_until="domcontentloaded", timeout=30000)
+            await asyncio.sleep(1.5)
             await send_frame(ws, page, viewer_url)
 
             history = []
 
-            for step in range(1, 16):
+            for step in range(1, 20):
                 await pause_event.wait()
 
                 if len(context.pages) > 1:
@@ -147,7 +128,7 @@ async def websocket_endpoint(ws: WebSocket):
                     await ws.send_json({
                         "type": "pause",
                         "reason": "stuck",
-                        "summary": "Agent needs help here. Click the target in the interactive tab and press Done / Resume."
+                        "summary": "I seem stuck repeating an action. Click the target in the interactive tab and press Resume."
                     })
                     await pause_event.wait()
                     history.append({"action": "user_helped", "url": page.url, "element_id": 0})
@@ -156,20 +137,19 @@ async def websocket_endpoint(ws: WebSocket):
 
                 prompt = f"""
                 User Goal: {goal}
-                Language: {lang} (Write 'thought', 'label', 'evidence', and choice labels in this language!)
-                URL: {page.url}
-                Past Actions: {history[-4:]}
-                User Choice: {json.dumps(user_choice_data)}
-                Elements: {json.dumps(elements[:55])}
+                Response Language: {lang} (Write 'thought' and choice labels/descriptions in this language!)
+                Current URL: {page.url}
+                Past Actions: {history[-5:]}
+                User Selection: {json.dumps(user_choice_data)}
+                Visible Elements: {json.dumps(elements[:85])}
 
                 Rules:
-                1. Pick operation: 'search', 'explore', 'filter', 'compare', 'form', 'input', 'approve', 'verify', or 'branch'.
-                2. If search shows multiple candidate sites for an ambiguous name, set action='present_choices' with top 4 sites (label + URL in value).
-                3. If user asked to compare/select among multiple products, extract top 4 options and set action='present_choices'.
+                1. Set route_step (1 to 5) matching progress in category '{category}'.
+                2. If Google search shows multiple candidate sites for an ambiguous name, set action='present_choices' with top 4 websites (label + URL in value).
+                3. If user asked to find/compare multiple products (e.g., laptops under 80k), extract top 4 options and set action='present_choices' so user picks one before adding to cart.
                 4. If CAPTCHA appears, set action='wait_for_human'.
-                5. Skip non-mandatory login pop-ups. If login is mandatory and credentials were NOT provided, set action='wait_for_human'.
-                6. Set is_risky=True before final payment, form submit, or delete.
-                7. As soon as the goal is reached, set action='done' immediately with a clear final summary in 'thought'.
+                5. If a login modal has a Skip/Close/Guest button, click it. If login is mandatory and credentials are NOT in the prompt, set action='wait_for_human'. If credentials WERE in the prompt, type them in.
+                6. Set is_risky=True before final payment, form submission, or deletion.
                 """
 
                 response = client.models.generate_content(
@@ -184,12 +164,11 @@ async def websocket_endpoint(ws: WebSocket):
                 decision = json.loads(response.text)
                 await ws.send_json({
                     "type": "step_update",
-                    "operation": decision.get("operation", "explore"),
-                    "label": decision.get("label", "Step"),
+                    "route_step": decision.get("route_step", 2),
                     "thought": decision.get("thought", ""),
-                    "evidence": decision.get("evidence", page.url),
                     "url": page.url
                 })
+
                 action = decision.get("action")
 
                 if action == "present_choices":
@@ -203,8 +182,8 @@ async def websocket_endpoint(ws: WebSocket):
                     await pause_event.wait()
                     chosen = user_choice_data.get("value", "")
                     if chosen.startswith("http"):
-                        await page.goto(chosen, wait_until="domcontentloaded", timeout=25000)
-                        await asyncio.sleep(0.8)
+                        await page.goto(chosen, wait_until="domcontentloaded", timeout=30000)
+                        await asyncio.sleep(1.5)
                         await send_frame(ws, page, viewer_url)
                     history.append({"action": "user_selected", "value": chosen, "url": page.url})
                     continue
@@ -223,15 +202,15 @@ async def websocket_endpoint(ws: WebSocket):
                         continue
 
                 if action == "done":
-                    achieved, reason = verify_goal_achieved(client, goal, page.url, json.dumps(elements[:35]))
-                    if not achieved and step < 12:
+                    achieved, reason = verify_goal_achieved(client, goal, page.url, json.dumps(elements[:40]))
+                    if not achieved and step < 17:
                         history.append({"action": "recheck_failed", "reason": reason})
                         continue
                     await send_frame(ws, page, viewer_url)
                     await ws.send_json({
                         "type": "done",
-                        "summary": decision.get("thought"),
-                        "url": page.url
+                        "route_step": 5,
+                        "summary": decision.get("thought")
                     })
                     break
 
@@ -239,16 +218,16 @@ async def websocket_endpoint(ws: WebSocket):
                 selector = f"[data-agent-id='{el_id}']"
                 try:
                     if action == "click" and el_id > 0:
-                        await page.click(selector, timeout=3000)
+                        await page.click(selector, timeout=4000)
                     elif action == "type" and el_id > 0:
-                        await page.fill(selector, decision.get("text", ""), timeout=3000)
+                        await page.fill(selector, decision.get("text", ""), timeout=4000)
                         await page.press(selector, "Enter")
                     elif action == "scroll":
                         await page.mouse.wheel(0, 500)
                     elif action == "go_back":
                         await page.go_back()
 
-                    await asyncio.sleep(0.7)
+                    await asyncio.sleep(1.5)
                     await send_frame(ws, page, viewer_url)
                     history.append({"url": page.url, "action": action, "element_id": el_id})
                 except Exception as e:
