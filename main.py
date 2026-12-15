@@ -29,12 +29,15 @@ KNOWN_SITES = {
     "youtube": "https://youtube.com",
     "wikipedia": "https://wikipedia.org",
     "github": "https://github.com",
-    "ebay": "https://ebay.com",
-    "amazon": "https://amazon.com",
+    "ebay": "https://ebay.in",
+    "amazon": "https://amazon.in",
     "flipkart": "https://flipkart.com",
+    "myntra": "https://myntra.com",
+    "irctc": "https://irctc.co.in",
     "weather": "https://timeanddate.com",
     "books": "https://toscrape.com",
 }
+
 
 def resolve_initial_url(start_url: str, goal: str) -> str:
     if start_url:
