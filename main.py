@@ -53,6 +53,7 @@ async def send_frame(ws: WebSocket, page, viewer_url: str):
 def health():
     return {"status": "Autonomous Web Agent API Running"}
 
+@app.websocket("/")
 @app.websocket("/ws")
 async def websocket_endpoint(ws: WebSocket):
     await ws.accept()
