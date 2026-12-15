@@ -184,7 +184,7 @@ async def websocket_endpoint(ws: WebSocket):
                 })
 
                 completion = groq_client.chat.completions.create(
-                    model="model="openai/gpt-oss-120b",
+                    model="model="openai/gpt-oss-20b",
                     messages=[
                         {"role": "system", "content": system_prompt},
                         {"role": "user", "content": user_prompt},
