@@ -1,7 +1,8 @@
 fastapi
 uvicorn[standard]
 websockets
+wsproto
 playwright
 steel-sdk
-google-genai
+groq
 pydantic
