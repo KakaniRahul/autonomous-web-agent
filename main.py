@@ -131,6 +131,10 @@ async def websocket_endpoint(ws: WebSocket):
             )
             context = browser.contexts[0]
             page = context.pages[0]
+            await page.set_extra_http_headers({"Accept-Language": "en-IN,en;q=0.9,kn;q=0.8,hi;q=0.8"})
+            await context.grant_permissions(["geolocation"])
+            await context.set_geolocation({"latitude": 15.1394, "longitude": 76.9214})
+
 
             target_url = resolve_initial_url(raw_url, goal)
             await page.goto(target_url, wait_until="domcontentloaded", timeout=20000)
