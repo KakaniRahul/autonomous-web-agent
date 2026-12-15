@@ -1,6 +1,7 @@
-gradio
+fastapi
+uvicorn[standard]
+websockets
 playwright
 steel-sdk
 google-genai
 pydantic
-
